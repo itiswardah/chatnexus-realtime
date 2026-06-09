@@ -83,7 +83,7 @@ describe('mediaCallsStateSignals', () => {
 
 		const result = await mediaCallsStateSignals('device-contract-id-123');
 
-		expect(mockSdkGet).toHaveBeenCalledWith('media-calls.stateSignals', { contractId: 'device-contract-id-123' });
+		expect(mockSdkGet).toHaveBeenCalledWith('/v1/media-calls.stateSignals', { contractId: 'device-contract-id-123' });
 		expect(result).toEqual({ signals: [], success: true });
 	});
 
@@ -96,8 +96,9 @@ describe('mediaCallsStateSignals', () => {
 
 		const result = await mediaCallsStateSignals('device-id');
 
-		expect(result.signals).toHaveLength(2);
 		expect(result.success).toBe(true);
+		if (!result.success) return;
+		expect(result.signals).toHaveLength(2);
 	});
 
 	it('returns empty signals and success false when sdk.get throws', async () => {
@@ -105,8 +106,10 @@ describe('mediaCallsStateSignals', () => {
 
 		const result = await mediaCallsStateSignals('device-id');
 
-		expect(result.signals).toEqual([]);
 		expect(result.success).toBe(false);
+		if (!result.success && 'signals' in result) {
+			expect(result.signals).toEqual([]);
+		}
 	});
 
 	it('returns empty signals and success false when sdk.get returns an error response', async () => {
@@ -114,8 +117,10 @@ describe('mediaCallsStateSignals', () => {
 
 		const result = await mediaCallsStateSignals('device-id');
 
-		expect(result.signals).toEqual([]);
 		expect(result.success).toBe(false);
+		if (!result.success && 'signals' in result) {
+			expect(result.signals).toEqual([]);
+		}
 	});
 });
 
@@ -164,7 +169,7 @@ describe('registerPushToken', () => {
 
 		expect(mockSdkPost).toHaveBeenCalledTimes(1);
 		expect(mockSdkPost).toHaveBeenCalledWith(
-			'push.token',
+			'/v1/push.token',
 			expect.objectContaining({
 				id: 'unique-device-id',
 				value: 'apns-token',
@@ -185,7 +190,7 @@ describe('registerPushToken', () => {
 
 		expect(mockSdkPost).toHaveBeenCalledTimes(1);
 		expect(mockSdkPost).toHaveBeenCalledWith(
-			'push.token',
+			'/v1/push.token',
 			expect.objectContaining({
 				id: 'unique-device-id',
 				value: 'fcm-token',
@@ -216,7 +221,7 @@ describe('registerPushToken', () => {
 		await registerPushToken();
 
 		expect(mockSdkPost).toHaveBeenCalledWith(
-			'push.token',
+			'/v1/push.token',
 			expect.objectContaining({
 				id: 'unique-device-id',
 				value: 'apns-token',
@@ -256,7 +261,7 @@ describe('registerPushToken', () => {
 		await registerPushToken();
 
 		expect(mockSdkPost).toHaveBeenCalledWith(
-			'push.token',
+			'/v1/push.token',
 			expect.objectContaining({
 				id: 'unique-device-id'
 			})

@@ -43,14 +43,14 @@ const UserNotificationPreferencesView = () => {
 	useEffect(() => {
 		async function getPreferences() {
 			try {
-				const result = await getUserPreferences(userId);
+				const result = await getUserPreferences();
 				if (result.success) {
-					setLoading(false);
 					setPreferences(result.preferences);
 				}
 			} catch (error) {
-				setLoading(false);
 				log(error);
+			} finally {
+				setLoading(false);
 			}
 		}
 		getPreferences();

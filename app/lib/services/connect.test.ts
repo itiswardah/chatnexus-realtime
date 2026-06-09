@@ -1,4 +1,4 @@
-import { connect, determineAuthType, disconnect } from './connect';
+import { checkAndReopen, connect, determineAuthType, disconnect, login, loginTOTP } from './connect';
 import { mediaSessionInstance } from './voip/MediaSessionInstance';
 import { pendingHangups } from './voip/pendingHangups';
 import { unsubscribeRooms } from '../methods/subscribeRooms';
@@ -7,50 +7,87 @@ jest.mock('./voip/MediaSessionInstance', () => ({
 	mediaSessionInstance: { reset: jest.fn(), drainPendingHangups: jest.fn() }
 }));
 
-// Mock the isIOS helper
 jest.mock('../methods/helpers/deviceInfo', () => ({
 	...jest.requireActual('../methods/helpers/deviceInfo'),
 	isIOS: false
 }));
 
-const mockOnStreamDataStops: jest.Mock[] = [];
-const mockOnStreamData = jest.fn<Promise<{ stop: jest.Mock }>, [string, (...args: any[]) => void]>(() => {
-	const stop = jest.fn();
-	mockOnStreamDataStops.push(stop);
-	return Promise.resolve({ stop });
-});
-const mockSdkConnect = jest.fn<Promise<void>, []>(() => Promise.resolve());
-const mockSdkAbort = jest.fn<void, []>();
-const mockSdkDisconnect = jest.fn<void, []>();
-const mockSdkInitialize = jest.fn<void, [string]>();
-const mockSdkCurrent = {
-	onStreamData: (event: string, cb: (...args: any[]) => void) => mockOnStreamData(event, cb),
-	connect: () => mockSdkConnect(),
-	abort: () => mockSdkAbort()
-};
-jest.mock('./sdk', () => ({
-	__esModule: true,
-	default: {
-		initialize: (server: string) => mockSdkInitialize(server),
-		disconnect: () => mockSdkDisconnect(),
-		get current() {
-			return mockSdkCurrent;
+// --- SDK mock ---
+// The new DDP SDK registers a single connection.on('connection', cb) listener.
+// All event-driven tests invoke getCapturedConnectionListener() to drive it.
+const mockConnectionOn = jest.fn();
+const mockConnectionConnect = jest.fn().mockResolvedValue(undefined);
+const mockConnectionCheckAndReopen = jest.fn().mockResolvedValue(true);
+const mockSdkInitialize = jest.fn().mockResolvedValue(undefined);
+const mockSdkOnCollection = jest.fn();
+const mockSdkDisconnect = jest.fn();
+
+const mockSdkLogin = jest.fn();
+const mockAccountUser: { value: any } = { value: undefined };
+
+jest.mock('./sdk', () => {
+	const state: { server: string | undefined; currentEnabled: boolean } = { server: undefined, currentEnabled: true };
+	return {
+		__esModule: true,
+		default: {
+			get server() {
+				return state.server;
+			},
+			disconnect: (...args: any[]) => mockSdkDisconnect(...args),
+			initialize: (s: string) => mockSdkInitialize(s),
+			onCollection: (...args: any[]) => mockSdkOnCollection(...args),
+			login: (...args: any[]) => mockSdkLogin(...args),
+			get current() {
+				if (!state.currentEnabled) return undefined;
+				return {
+					account: { user: mockAccountUser.value },
+					connection: {
+						on: (event: string, cb: any) => mockConnectionOn(event, cb),
+						connect: () => mockConnectionConnect(),
+						checkAndReopen: () => mockConnectionCheckAndReopen()
+					}
+				};
+			}
+		},
+		__setServer: (v: string | undefined) => {
+			state.server = v;
+		},
+		__setCurrentEnabled: (v: boolean) => {
+			state.currentEnabled = v;
 		}
-	}
+	};
+});
+
+const mockTwoFactor = jest.fn();
+jest.mock('./twoFactor', () => ({
+	twoFactor: (...args: any[]) => mockTwoFactor(...args)
 }));
 
+jest.mock('../../ee/omnichannel/actions/inquiry', () => ({
+	inquiryRequest: jest.fn().mockReturnValue({ type: 'INQUIRY_REQUEST' })
+}));
+
+const sdkMock = jest.requireMock('./sdk') as {
+	__setServer: (v: string | undefined) => void;
+	__setCurrentEnabled: (v: boolean) => void;
+};
+
+// --- Store mock ---
 type MockStoreState = {
 	meteor: { connected: boolean };
 	login: { user: unknown; isAuthenticated: boolean };
 	settings: Record<string, unknown>;
+	server: { version: string };
 };
 const mockStoreGetState = jest.fn<MockStoreState, []>(() => ({
 	meteor: { connected: false },
 	login: { user: null, isAuthenticated: false },
-	settings: {}
+	settings: {},
+	server: { version: '6.0.0' }
 }));
 const mockStoreDispatch = jest.fn<unknown, [unknown]>();
 const mockStoreSubscribe = jest.fn<() => void, [() => void]>(() => () => undefined);
+
 jest.mock('../store/auxStore', () => ({
 	store: {
 		getState: () => mockStoreGetState(),
@@ -61,31 +98,43 @@ jest.mock('../store/auxStore', () => ({
 
 jest.mock('../database', () => ({
 	__esModule: true,
-	default: {
-		setActiveDB: jest.fn(),
-		active: { get: jest.fn() }
-	}
+	default: { setActiveDB: jest.fn(), active: { get: jest.fn() } }
 }));
 
-jest.mock('../methods/subscribeRooms', () => ({
-	unsubscribeRooms: jest.fn()
-}));
-
-jest.mock('../methods/getSettings', () => ({
-	getSettings: jest.fn()
-}));
-
+jest.mock('../methods/subscribeRooms', () => ({ unsubscribeRooms: jest.fn() }));
+jest.mock('../methods/getSettings', () => ({ getSettings: jest.fn().mockResolvedValue(undefined) }));
 jest.mock('../methods/helpers/events', () => ({
 	__esModule: true,
 	default: { emit: jest.fn(), on: jest.fn(), removeListener: jest.fn() }
 }));
+jest.mock('../methods/helpers/protectedFunction', () => ({ __esModule: true, default: (fn: any) => fn }));
+jest.mock('../methods/helpers/log', () => ({ __esModule: true, default: jest.fn() }));
+jest.mock('../methods/setUser', () => ({ _setUser: jest.fn(), _activeUsers: { activeUsers: {} }, _setUserTimer: {} }));
+jest.mock('../methods/getRoles', () => ({ onRolesChanged: jest.fn() }));
+jest.mock('../methods/getUsersPresence', () => ({ setPresenceCap: jest.fn() }));
 
-const mockLog = jest.fn<void, unknown[]>();
-jest.mock('../methods/helpers/log', () => ({
-	__esModule: true,
-	default: (...args: unknown[]) => mockLog(...args)
+const mockHasRole = jest.fn();
+jest.mock('../methods/helpers', () => ({
+	...jest.requireActual('../methods/helpers'),
+	hasRole: (...args: any[]) => mockHasRole(...args)
 }));
 
+jest.mock('../../actions/connect', () => ({
+	connectRequest: jest.fn().mockReturnValue({ type: 'CONNECT_REQUEST' }),
+	connectSuccess: jest.fn().mockReturnValue({ type: 'CONNECT_SUCCESS' }),
+	disconnect: jest.fn().mockReturnValue({ type: 'DISCONNECT' })
+}));
+jest.mock('../../actions/login', () => ({
+	loginRequest: jest.fn().mockReturnValue({ type: 'LOGIN_REQUEST' }),
+	logout: jest.fn().mockReturnValue({ type: 'LOGOUT' }),
+	setLoginServices: jest.fn().mockReturnValue({ type: 'SET_LOGIN_SERVICES' }),
+	setUser: jest.fn().mockReturnValue({ type: 'SET_USER' })
+}));
+jest.mock('../../actions/settings', () => ({ updateSettings: jest.fn().mockReturnValue({ type: 'UPDATE_SETTINGS' }) }));
+jest.mock('../../actions/permissions', () => ({ updatePermission: jest.fn().mockReturnValue({ type: 'UPDATE_PERMISSION' }) }));
+jest.mock('../../actions/activeUsers', () => ({ setActiveUsers: jest.fn().mockReturnValue({ type: 'SET_ACTIVE_USERS' }) }));
+
+// --- Helpers ---
 const flushMicrotasks = async (): Promise<void> => {
 	for (let i = 0; i < 5; i += 1) {
 		// eslint-disable-next-line no-await-in-loop
@@ -93,8 +142,12 @@ const flushMicrotasks = async (): Promise<void> => {
 	}
 };
 
-const getHandlersByEvent = (event: string): Array<(...args: unknown[]) => void> =>
-	mockOnStreamData.mock.calls.filter(([e]) => e === event).map(([, cb]) => cb);
+/** Returns the status-handler callback registered via connection.on('connection', cb). */
+const getCapturedConnectionListener = (): ((status: string) => void) => {
+	const call = mockConnectionOn.mock.calls.find(([event]) => event === 'connection');
+	if (!call) throw new Error('connection listener was never registered');
+	return call[1];
+};
 
 interface IServices {
 	[index: string]: string | boolean;
@@ -105,6 +158,7 @@ interface IServices {
 	service: string;
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
 describe('determineAuthType', () => {
 	beforeEach(() => {
 		jest.clearAllMocks();
@@ -147,7 +201,7 @@ describe('determineAuthType', () => {
 			};
 
 			const result = determineAuthType(services);
-			expect(result).toBe('saml'); // Should continue to next conditions
+			expect(result).toBe('saml');
 		});
 
 		it('should not return oauth_custom when custom is false', () => {
@@ -160,7 +214,7 @@ describe('determineAuthType', () => {
 			};
 
 			const result = determineAuthType(services);
-			expect(result).toBe('saml'); // Should continue to next conditions
+			expect(result).toBe('saml');
 		});
 	});
 
@@ -205,7 +259,7 @@ describe('determineAuthType', () => {
 			};
 
 			const result = determineAuthType(services);
-			expect(result).toBe('not_supported'); // Should fall through to not_supported since isIOS is mocked as false
+			expect(result).toBe('not_supported');
 		});
 
 		it('should return not_supported when service is apple and name is empty but isIOS is false', () => {
@@ -218,7 +272,7 @@ describe('determineAuthType', () => {
 			};
 
 			const result = determineAuthType(services);
-			expect(result).toBe('not_supported'); // Should fall through to not_supported since isIOS is mocked as false
+			expect(result).toBe('not_supported');
 		});
 	});
 
@@ -319,7 +373,7 @@ describe('determineAuthType', () => {
 			};
 
 			const result = determineAuthType(services);
-			expect(result).toBe('oauth'); // name 'github' should be used
+			expect(result).toBe('oauth');
 		});
 
 		it('should use service as authName when name is empty', () => {
@@ -332,7 +386,7 @@ describe('determineAuthType', () => {
 			};
 
 			const result = determineAuthType(services);
-			expect(result).toBe('oauth'); // service 'facebook' should be used
+			expect(result).toBe('oauth');
 		});
 
 		it('should use service as authName when name is null', () => {
@@ -345,14 +399,14 @@ describe('determineAuthType', () => {
 			};
 
 			const result = determineAuthType(services);
-			expect(result).toBe('oauth'); // service 'google' should be used
+			expect(result).toBe('oauth');
 		});
 	});
 
 	describe('priority order', () => {
 		it('should prioritize oauth_custom over other types', () => {
 			const services: IServices = {
-				name: 'github', // This would normally return 'oauth'
+				name: 'github',
 				custom: true,
 				showButton: true,
 				buttonLabelText: 'Custom GitHub',
@@ -360,12 +414,12 @@ describe('determineAuthType', () => {
 			};
 
 			const result = determineAuthType(services);
-			expect(result).toBe('oauth_custom'); // Should return oauth_custom first
+			expect(result).toBe('oauth_custom');
 		});
 
 		it('should prioritize saml over oauth', () => {
 			const services: IServices = {
-				name: 'github', // This would normally return 'oauth'
+				name: 'github',
 				custom: false,
 				showButton: true,
 				buttonLabelText: 'SAML GitHub',
@@ -373,12 +427,12 @@ describe('determineAuthType', () => {
 			};
 
 			const result = determineAuthType(services);
-			expect(result).toBe('saml'); // Should return saml before checking for oauth
+			expect(result).toBe('saml');
 		});
 
 		it('should prioritize cas over oauth', () => {
 			const services: IServices = {
-				name: 'github', // This would normally return 'oauth'
+				name: 'github',
 				custom: false,
 				showButton: true,
 				buttonLabelText: 'CAS GitHub',
@@ -386,11 +440,12 @@ describe('determineAuthType', () => {
 			};
 
 			const result = determineAuthType(services);
-			expect(result).toBe('cas'); // Should return cas before checking for oauth
+			expect(result).toBe('cas');
 		});
 	});
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
 describe('VoIP media session lifecycle (disconnect)', () => {
 	it('calls mediaSessionInstance.reset when disconnect runs', () => {
 		disconnect();
@@ -398,35 +453,105 @@ describe('VoIP media session lifecycle (disconnect)', () => {
 	});
 });
 
-describe('connect — pendingHangups drain on reconnect', () => {
+// ─────────────────────────────────────────────────────────────────────────────
+describe('connect — connection status handler', () => {
+	const SERVER = 'https://example.com';
+
 	beforeEach(() => {
 		jest.clearAllMocks();
-		mockOnStreamDataStops.length = 0;
-		pendingHangups.clear();
+		sdkMock.__setServer(undefined);
 		mockStoreGetState.mockReturnValue({
 			meteor: { connected: false },
 			login: { user: null, isAuthenticated: false },
-			settings: {}
+			settings: {},
+			server: { version: '6.0.0' }
+		});
+	});
+
+	it('returns early without initializing when server is already active', async () => {
+		sdkMock.__setServer(SERVER);
+		await connect({ server: SERVER });
+		expect(mockSdkInitialize).not.toHaveBeenCalled();
+	});
+
+	it('dispatches connectSuccess and loginRequest(resume) on reconnect when user has a token', async () => {
+		await connect({ server: SERVER });
+		const listener = getCapturedConnectionListener();
+		const connectSuccessMock = jest.requireMock('../../actions/connect').connectSuccess;
+		const loginRequestMock = jest.requireMock('../../actions/login').loginRequest;
+
+		mockStoreGetState.mockReturnValue({
+			meteor: { connected: false },
+			login: { user: { token: 'auth-token-123' }, isAuthenticated: false },
+			settings: {},
+			server: { version: '6.0.0' }
+		});
+
+		listener('connected');
+
+		expect(connectSuccessMock).toHaveBeenCalled();
+		expect(loginRequestMock).toHaveBeenCalledWith({ resume: 'auth-token-123' }, false);
+	});
+
+	it('does not dispatch connectSuccess when socket was already marked connected', async () => {
+		await connect({ server: SERVER });
+		const listener = getCapturedConnectionListener();
+		const connectSuccessMock = jest.requireMock('../../actions/connect').connectSuccess;
+
+		mockStoreGetState.mockReturnValue({
+			meteor: { connected: true },
+			login: { user: null, isAuthenticated: false },
+			settings: {},
+			server: { version: '6.0.0' }
+		});
+
+		listener('connected');
+
+		expect(connectSuccessMock).not.toHaveBeenCalled();
+	});
+
+	it('does not dispatch loginRequest when user has no token', async () => {
+		await connect({ server: SERVER });
+		const listener = getCapturedConnectionListener();
+		const loginRequestMock = jest.requireMock('../../actions/login').loginRequest;
+
+		mockStoreGetState.mockReturnValue({
+			meteor: { connected: false },
+			login: { user: { token: null }, isAuthenticated: false },
+			settings: {},
+			server: { version: '6.0.0' }
+		});
+
+		listener('connected');
+
+		expect(loginRequestMock).not.toHaveBeenCalled();
+	});
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+describe('connect — pendingHangups drain on reconnect', () => {
+	const SERVER = 'https://example.com';
+
+	beforeEach(() => {
+		jest.clearAllMocks();
+		sdkMock.__setServer(undefined);
+		pendingHangups.clear();
+		// isAuthenticated + connected = true so awaitDdpLoggedIn resolves immediately
+		mockStoreGetState.mockReturnValue({
+			meteor: { connected: true },
+			login: { user: null, isAuthenticated: true },
+			settings: {},
+			server: { version: '6.0.0' }
 		});
 	});
 
 	it('drains pendingHangups via mediaSessionInstance after close → connected', async () => {
 		pendingHangups.record('call-a');
-		mockStoreGetState.mockReturnValue({
-			meteor: { connected: true },
-			login: { user: null, isAuthenticated: true },
-			settings: {}
-		});
+		await connect({ server: SERVER });
+		const listener = getCapturedConnectionListener();
 
-		await connect({ server: 'https://example.com' });
-
-		const connectedHandlers = getHandlersByEvent('connected');
-		const closeHandlers = getHandlersByEvent('close');
-		const drainHandler = connectedHandlers[1];
-		const closeHandler = closeHandlers[0];
-
-		closeHandler();
-		drainHandler();
+		listener('closed');
+		listener('connected');
 		await flushMicrotasks();
 
 		expect(mediaSessionInstance.drainPendingHangups).toHaveBeenCalledTimes(1);
@@ -434,62 +559,78 @@ describe('connect — pendingHangups drain on reconnect', () => {
 
 	it('does not drain when "connected" fires without a prior "close"', async () => {
 		pendingHangups.record('call-a');
-		mockStoreGetState.mockReturnValue({
-			meteor: { connected: true },
-			login: { user: null, isAuthenticated: true },
-			settings: {}
-		});
+		await connect({ server: SERVER });
+		const listener = getCapturedConnectionListener();
 
-		await connect({ server: 'https://example.com' });
-
-		const drainHandler = getHandlersByEvent('connected')[1];
-
-		drainHandler();
+		listener('connected');
 		await flushMicrotasks();
 
 		expect(mediaSessionInstance.drainPendingHangups).not.toHaveBeenCalled();
 	});
 
 	it('skips drainPendingHangups when pendingHangups is empty', async () => {
-		mockStoreGetState.mockReturnValue({
-			meteor: { connected: true },
-			login: { user: null, isAuthenticated: true },
-			settings: {}
-		});
+		await connect({ server: SERVER });
+		const listener = getCapturedConnectionListener();
 
-		await connect({ server: 'https://example.com' });
-
-		const drainHandler = getHandlersByEvent('connected')[1];
-		const closeHandler = getHandlersByEvent('close')[0];
-
-		closeHandler();
-		drainHandler();
+		listener('closed');
+		listener('connected');
 		await flushMicrotasks();
 
 		expect(mediaSessionInstance.drainPendingHangups).not.toHaveBeenCalled();
 	});
 
 	it('stops the previous pendingHangups connected listener when connect runs again', async () => {
-		await connect({ server: 'https://example.com' });
-		// onStreamData call order: 'connecting', 'connected', 'close', 'connected' (drain), ...
-		// pendingHangupsConnectedListener is the second 'connected' registration — index 3.
-		const firstDrainStop = mockOnStreamDataStops[3];
+		// Arm the drain on the first connection
+		pendingHangups.record('call-a');
+		await connect({ server: SERVER });
+		const firstListener = getCapturedConnectionListener();
+		firstListener('closed');
 
-		await connect({ server: 'https://example.com' });
+		// Reconnect to a new server — new closure resets pendingHangupsDrainArmed to false
+		sdkMock.__setServer(undefined);
+		mockConnectionOn.mockClear();
+		await connect({ server: 'https://other.example.com' });
+		const secondListener = getCapturedConnectionListener();
+
+		// Firing 'connected' on the new connection should NOT drain (armed state was not carried over)
+		secondListener('connected');
 		await flushMicrotasks();
 
-		expect(firstDrainStop).toHaveBeenCalled();
+		expect(mediaSessionInstance.drainPendingHangups).not.toHaveBeenCalled();
+	});
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+describe('checkAndReopen', () => {
+	afterEach(() => {
+		sdkMock.__setCurrentEnabled(true);
+	});
+
+	it('resolves false when sdk.current is undefined', async () => {
+		sdkMock.__setCurrentEnabled(false);
+		await expect(checkAndReopen()).resolves.toBe(false);
+	});
+
+	it('delegates to connection.checkAndReopen() and returns its result', async () => {
+		mockConnectionCheckAndReopen.mockResolvedValueOnce(true);
+		await expect(checkAndReopen()).resolves.toBe(true);
+		expect(mockConnectionCheckAndReopen).toHaveBeenCalledTimes(1);
+	});
+
+	it('forwards false when connection.checkAndReopen() resolves false', async () => {
+		mockConnectionCheckAndReopen.mockResolvedValueOnce(false);
+		await expect(checkAndReopen()).resolves.toBe(false);
 	});
 });
 
 describe('connect — rooms subscription guard reset on close', () => {
 	beforeEach(() => {
 		jest.clearAllMocks();
-		mockOnStreamDataStops.length = 0;
 		mockStoreGetState.mockReturnValue({
 			meteor: { connected: false },
 			login: { user: null, isAuthenticated: false },
-			settings: {}
+			settings: {},
+			server: { version: '6.0.0' }
 		});
 	});
 
@@ -505,11 +646,202 @@ describe('connect — rooms subscription guard reset on close', () => {
 		// connect() itself calls unsubscribeRooms() once while tearing down prior listeners; ignore it.
 		(unsubscribeRooms as jest.Mock).mockClear();
 
-		const closeHandler = getHandlersByEvent('close')[0];
-		closeHandler();
+		const listener = getCapturedConnectionListener();
+		listener('closed');
 
 		expect(unsubscribeRooms).toHaveBeenCalledTimes(1);
 	});
 });
 
 // Note: Apple authentication when isIOS is true is tested in connect.ios.test.ts
+
+// ─────────────────────────────────────────────────────────────────────────────
+describe('login', () => {
+	beforeEach(() => {
+		mockSdkLogin.mockReset();
+		mockStoreGetState.mockReturnValue({
+			meteor: { connected: true },
+			login: { user: null, isAuthenticated: false },
+			settings: {},
+			server: { version: '6.0.0' }
+		});
+		mockAccountUser.value = undefined;
+	});
+
+	it('throws when sdk.login result has no me', async () => {
+		mockSdkLogin.mockResolvedValue({});
+		await expect(login({ user: 'u', password: 'p' } as any)).rejects.toThrow("Couldn't fetch user data");
+	});
+
+	it('throws when sdk.current.account.user is missing', async () => {
+		mockSdkLogin.mockResolvedValue({ me: { username: 'john' } });
+		mockAccountUser.value = undefined;
+		await expect(login({ user: 'u', password: 'p' } as any)).rejects.toThrow('Login failed: no user returned');
+	});
+
+	it('returns an ILoggedUser combining account.user + me', async () => {
+		mockAccountUser.value = { id: 'u-1', token: 'tok-1' };
+		mockSdkLogin.mockResolvedValue({
+			me: { username: 'john', name: 'John D', language: 'en', emails: [{ address: 'j@x.com' }] }
+		});
+		const result = await login({ user: 'john', password: 'p' } as any);
+		expect(result).toEqual(
+			expect.objectContaining({
+				id: 'u-1',
+				token: 'tok-1',
+				username: 'john',
+				name: 'John D',
+				language: 'en'
+			})
+		);
+	});
+
+	it('reads showMessageInMainThread / enableMessageParserEarlyAdoption from me on RC < 5.0', async () => {
+		mockStoreGetState.mockReturnValue({
+			meteor: { connected: true },
+			login: { user: null, isAuthenticated: false },
+			settings: {},
+			server: { version: '4.9.0' }
+		});
+		mockAccountUser.value = { id: 'u-1', token: 'tok-1' };
+		mockSdkLogin.mockResolvedValue({
+			me: {
+				username: 'john',
+				settings: { preferences: { enableMessageParserEarlyAdoption: false, showMessageInMainThread: true } }
+			}
+		});
+		const result = await login({ user: 'john', password: 'p' } as any);
+		expect(result?.enableMessageParserEarlyAdoption).toBe(false);
+		expect(result?.showMessageInMainThread).toBe(true);
+	});
+});
+
+describe('loginTOTP', () => {
+	beforeEach(() => {
+		mockSdkLogin.mockReset();
+		mockTwoFactor.mockReset();
+		mockStoreDispatch.mockReset();
+		mockStoreGetState.mockReturnValue({
+			meteor: { connected: true },
+			login: { user: null, isAuthenticated: false },
+			settings: {},
+			server: { version: '6.0.0' }
+		});
+		mockAccountUser.value = { id: 'u-1', token: 'tok-1' };
+	});
+
+	it('returns the login result when no 2FA challenge is raised', async () => {
+		mockSdkLogin.mockResolvedValue({ me: { username: 'john' } });
+		const result = await loginTOTP({ user: 'john', password: 'p' } as any);
+		expect(result.username).toBe('john');
+	});
+
+	it('prompts twoFactor with details.method and retries when totp-required', async () => {
+		mockSdkLogin
+			.mockRejectedValueOnce({ data: { error: 'totp-required', details: { method: 'totp' } } })
+			.mockResolvedValueOnce({ me: { username: 'john' } });
+		mockTwoFactor.mockResolvedValue({ twoFactorCode: '123456', twoFactorMethod: 'totp' });
+
+		const result = await loginTOTP({ user: 'john', password: 'p' } as any, true);
+		expect(mockTwoFactor).toHaveBeenCalledWith({ method: 'totp', invalid: false });
+		expect(result.username).toBe('john');
+	});
+
+	it('passes invalid:true when retrying after totp-invalid', async () => {
+		mockSdkLogin
+			.mockRejectedValueOnce({
+				data: { error: 'totp-invalid', details: { method: 'totp', error: 'totp-invalid' } }
+			})
+			.mockResolvedValueOnce({ me: { username: 'john' } });
+		mockTwoFactor.mockResolvedValue({ twoFactorCode: '999999', twoFactorMethod: 'totp' });
+		await loginTOTP({ user: 'john', password: 'p' } as any, true);
+		expect(mockTwoFactor).toHaveBeenCalledWith({ method: 'totp', invalid: true });
+	});
+
+	it('passes invalid:true when e.data.error is totp-invalid even if details.error is absent', async () => {
+		mockSdkLogin
+			.mockRejectedValueOnce({
+				// details.error is intentionally absent — only e.data.error is set
+				data: { error: 'totp-invalid', details: { method: 'totp' } }
+			})
+			.mockResolvedValueOnce({ me: { username: 'john' } });
+		mockTwoFactor.mockResolvedValue({ twoFactorCode: '777777', twoFactorMethod: 'totp' });
+		await loginTOTP({ user: 'john', password: 'p' } as any, true);
+		expect(mockTwoFactor).toHaveBeenCalledWith({ method: 'totp', invalid: true });
+	});
+
+	it('normalizes ldapPass to password on RC >= 3.9.0 before 2FA retry', async () => {
+		mockSdkLogin
+			.mockRejectedValueOnce({ data: { error: 'totp-required', details: { method: 'totp' } } })
+			.mockResolvedValueOnce({ me: { username: 'john' } });
+		mockTwoFactor.mockResolvedValue({ twoFactorCode: '111111', twoFactorMethod: 'totp' });
+		await loginTOTP({ username: 'john', ldapPass: 'secret-ldap' } as any, true);
+		const retryArgs = mockSdkLogin.mock.calls[1][0];
+		expect(retryArgs).toMatchObject({ user: 'john', password: 'secret-ldap', code: '111111' });
+		expect(retryArgs).not.toHaveProperty('ldapPass');
+	});
+
+	it('wraps the retry params in a totp envelope when loginEmailPassword is falsy', async () => {
+		mockSdkLogin
+			.mockRejectedValueOnce({ data: { error: 'totp-required', details: { method: 'totp' } } })
+			.mockResolvedValueOnce({ me: { username: 'service' } });
+		mockTwoFactor.mockResolvedValue({ twoFactorCode: '222222', twoFactorMethod: 'totp' });
+		await loginTOTP({ user: 'service', password: 'p' } as any);
+		const retryArgs = mockSdkLogin.mock.calls[1][0];
+		expect(retryArgs).toMatchObject({ totp: { login: expect.any(Object), code: '222222' } });
+	});
+
+	it('rejects when twoFactor is cancelled', async () => {
+		mockSdkLogin.mockRejectedValue({ data: { error: 'totp-required', details: { method: 'totp' } } });
+		mockTwoFactor.mockRejectedValue(new Error('cancelled'));
+		await expect(loginTOTP({ user: 'john', password: 'p' } as any, true)).rejects.toBeUndefined();
+	});
+
+	it('rejects non-2FA errors as-is', async () => {
+		mockSdkLogin.mockRejectedValue(new Error('500 server'));
+		await expect(loginTOTP({ user: 'john', password: 'p' } as any)).rejects.toThrow('500 server');
+	});
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Fix 4 regression — inquiry dispatch on reconnect
+describe('connection status handler (Fix 4 regression)', () => {
+	beforeEach(() => {
+		mockConnectionOn.mockReset();
+		mockStoreDispatch.mockReset();
+		mockHasRole.mockReset();
+		sdkMock.__setServer(undefined);
+	});
+
+	it('dispatches inquiryRequest on connected when user is a livechat-agent', async () => {
+		mockHasRole.mockImplementation((r: string) => r === 'livechat-agent');
+		await connect({ server: 'https://x.com' });
+		const listener = getCapturedConnectionListener();
+		mockStoreGetState.mockReturnValue({
+			meteor: { connected: false },
+			login: { user: { token: 't' }, isAuthenticated: true },
+			settings: {},
+			server: { version: '6.0.0' }
+		});
+		listener('connected');
+		await flushMicrotasks();
+		const actions = mockStoreDispatch.mock.calls.map(([action]) => (action as any).type);
+		expect(actions).toContain('INQUIRY_REQUEST');
+	});
+
+	it('does NOT dispatch inquiryRequest on connected when user has no livechat role', async () => {
+		mockHasRole.mockReturnValue(false);
+		await connect({ server: 'https://no-livechat.com' });
+		const listener = getCapturedConnectionListener();
+		mockStoreGetState.mockReturnValue({
+			meteor: { connected: false },
+			login: { user: { token: 't' }, isAuthenticated: true },
+			settings: {},
+			server: { version: '6.0.0' }
+		});
+		listener('connected');
+		await flushMicrotasks();
+		const actions = mockStoreDispatch.mock.calls.map(([action]) => (action as any).type);
+		expect(actions).not.toContain('INQUIRY_REQUEST');
+	});
+});
