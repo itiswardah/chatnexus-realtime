@@ -263,7 +263,7 @@ const checkVoipPermission = async () => {
 			return;
 		}
 		if (!mediaSessionStore.getCurrentInstance()) {
-			mediaSessionInstance.init(userId);
+			mediaSessionInstance.init(userId).catch(log);
 		}
 	} catch (e) {
 		log(e);

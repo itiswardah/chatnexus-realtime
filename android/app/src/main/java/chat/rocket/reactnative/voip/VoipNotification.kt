@@ -486,7 +486,7 @@ class VoipNotification(private val context: Context) {
         }
 
         /**
-         * Rejects an incoming call because the user is already on another call.
+         * Rejects an incoming call over REST without presenting any UI.
          *
          * Uses [MediaCallsAnswerRequest] over REST to send the reject signal.
          * Unlike [startListeningForCallEnd] (used by the normal incoming-call path), this
@@ -494,11 +494,7 @@ class VoipNotification(private val context: Context) {
          * handler, because no incoming-call UI was ever shown and there is nothing
          * to dismiss if the caller hangs up or another device answers.
          */
-        @JvmStatic
-        fun rejectBusyCall(context: Context, payload: VoipPayload) {
-            if (BuildConfig.DEBUG) {
-                Log.d(TAG, "Rejected busy call ${payload.callId} — user already on a call")
-            }
+        private fun rejectIncomingCallSilently(context: Context, payload: VoipPayload) {
             cancelTimeout(payload.callId)
             MediaCallsAnswerRequest.fetch(
                 context = context,
@@ -508,6 +504,47 @@ class VoipNotification(private val context: Context) {
                 answer = "reject",
                 supportedFeatures = null
             ) { _ -> }
+        }
+
+        /**
+         * Rejects an incoming call because the user is already on another call.
+         */
+        @JvmStatic
+        fun rejectBusyCall(context: Context, payload: VoipPayload) {
+            if (BuildConfig.DEBUG) {
+                Log.d(TAG, "Rejected busy call ${payload.callId} — user already on a call")
+            }
+            rejectIncomingCallSilently(context, payload)
+        }
+
+        /**
+         * Returns true when [payload] is fresh enough to present as an incoming call.
+         * Logs and returns false when [getRemainingLifetimeMs] is null (no createdAt) or the
+         * call has already expired.
+         */
+        private fun isPayloadFreshForIncoming(payload: VoipPayload): Boolean {
+            if (payload.getRemainingLifetimeMs() == null) {
+                if (BuildConfig.DEBUG) {
+                    Log.w(TAG, "Skipping incoming VoIP call without a valid createdAt timestamp - callId: ${payload.callId}")
+                }
+                return false
+            }
+            if (payload.isExpired()) {
+                if (BuildConfig.DEBUG) {
+                    Log.d(TAG, "Skipping expired incoming VoIP call - callId: ${payload.callId}")
+                }
+                return false
+            }
+            return true
+        }
+
+        /** Log-only: no Telecom registration, no notification, no per-call DDP, no REST —
+         * the device stays silent and the call keeps ringing on the user's other devices. */
+        @JvmStatic
+        fun ignoreNoMicPermissionCall(payload: VoipPayload) {
+            if (BuildConfig.DEBUG) {
+                Log.d(TAG, "Ignoring incoming call ${payload.callId} — microphone permission denied")
+            }
         }
 
         // -- Native DDP Listener (Call End Detection) --
@@ -663,23 +700,14 @@ class VoipNotification(private val context: Context) {
     fun onMessageReceived(voipPayload: VoipPayload) {
         when {
             voipPayload.isVoipIncomingCall() -> {
-                val isValidForIncoming =
-                    voipPayload.getRemainingLifetimeMs() != null && !voipPayload.isExpired()
-                when (decideIncomingVoipPushAction(isValidForIncoming, hasActiveCall(context))) {
-                    VoipIncomingPushAction.STALE -> {
-                        if (voipPayload.getRemainingLifetimeMs() == null) {
-                            if (BuildConfig.DEBUG) {
-                                Log.w(
-                                    TAG,
-                                    "Skipping incoming VoIP call without a valid createdAt timestamp - callId: ${voipPayload.callId}"
-                                )
-                            }
-                        } else {
-                            if (BuildConfig.DEBUG) {
-                                Log.d(TAG, "Skipping expired incoming VoIP call - callId: ${voipPayload.callId}")
-                            }
-                        }
-                    }
+                val isValidForIncoming = isPayloadFreshForIncoming(voipPayload)
+                val hasMicPermission = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                when (decideIncomingVoipPushAction(isValidForIncoming, hasActiveCall(context), hasMicPermission)) {
+                    VoipIncomingPushAction.STALE -> { /* logged by isPayloadFreshForIncoming */ }
+                    VoipIncomingPushAction.IGNORE_NO_PERMISSION -> ignoreNoMicPermissionCall(voipPayload)
                     VoipIncomingPushAction.REJECT_BUSY -> rejectBusyCall(context, voipPayload)
                     VoipIncomingPushAction.SHOW_INCOMING -> showIncomingCall(voipPayload)
                 }
@@ -724,21 +752,9 @@ class VoipNotification(private val context: Context) {
      * @param voipPayload The VoIP payload containing call information
      */
     fun showIncomingCall(voipPayload: VoipPayload) {
+        if (!isPayloadFreshForIncoming(voipPayload)) return
         val callId = voipPayload.callId
         val caller = voipPayload.caller
-        if (voipPayload.getRemainingLifetimeMs() == null) {
-            if (BuildConfig.DEBUG) {
-                Log.w(TAG, "Skipping incoming VoIP call without a valid createdAt timestamp - callId: $callId")
-            }
-            return
-        }
-
-        if (voipPayload.isExpired()) {
-            if (BuildConfig.DEBUG) {
-                Log.d(TAG, "Skipping expired incoming VoIP call - callId: $callId")
-            }
-            return
-        }
 
         if (BuildConfig.DEBUG) {
             Log.d(TAG, "Showing incoming VoIP call - callId: $callId, caller: $caller")

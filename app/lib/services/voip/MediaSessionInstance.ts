@@ -33,7 +33,12 @@ import { getDMSubscriptionByUsername } from '../../database/services/Subscriptio
 import { getUidDirectMessage } from '../../methods/helpers/helpers';
 import log from '../../methods/helpers/log';
 import { isInActiveVoipCall } from './isInActiveVoipCall';
-import { requestVoipCallPermissions } from '../../methods/voipCallPermissions';
+import {
+	hasVoipCallPermission,
+	preAcquireVoipMicPermission,
+	requestVoipCallPermissions,
+	showVoipMicrophoneDeniedAlert
+} from '../../methods/voipCallPermissions';
 import I18n from '../../../i18n';
 import { showErrorAlert } from '../../methods/helpers/info';
 
@@ -47,6 +52,7 @@ class MediaSessionInstance {
 	private mediaSessionStoreChangeUnsubscribe: (() => void) | null = null;
 	private storeTimeoutUnsubscribe: (() => void) | null = null;
 	private storeIceServersUnsubscribe: (() => void) | null = null;
+	private answeringCallIds = new Set<string>();
 
 	private tryAnswerIfNativeAcceptedNotification(signal: ServerMediaSignal): void {
 		const { call, nativeAcceptedCallId } = useCallStore.getState();
@@ -162,6 +168,9 @@ class MediaSessionInstance {
 				});
 			}
 		});
+
+		// Fire-and-forget: session setup never blocks on the OS permission dialog.
+		preAcquireVoipMicPermission().catch(error => log(error));
 	}
 
 	public answerCall = async (callId: string) => {
@@ -169,37 +178,51 @@ class MediaSessionInstance {
 		if (existingCall != null && existingCall.callId === callId) {
 			return;
 		}
+		// In-flight guard: REST replay and the DDP listener can both answer the same callId.
+		if (this.answeringCallIds.has(callId)) {
+			return;
+		}
+		this.answeringCallIds.add(callId);
+		try {
+			const mainCall = this.instance?.getCallData(callId);
 
-		const mainCall = this.instance?.getCallData(callId);
-
-		if (mainCall && mainCall.callId === callId) {
-			try {
-				await mainCall.accept();
-			} catch (error) {
-				log(error);
+			if (mainCall && mainCall.callId === callId) {
+				// Check-only: a locked/backgrounded answer can't show a dialog. Native already accepted server-side, so a denied mic ends the call.
+				const granted = await hasVoipCallPermission();
+				if (!granted) {
+					this.endCall(callId);
+					return;
+				}
+				try {
+					await mainCall.accept();
+				} catch (error) {
+					log(error);
+					terminateNativeCall(callId);
+					const st = useCallStore.getState();
+					if (st.nativeAcceptedCallId === callId) {
+						st.resetNativeCallId();
+					}
+					showErrorAlert(I18n.t('VoIP_Answer_Failed'), I18n.t('Oops'));
+					return;
+				}
+				RNCallKeep.setCurrentCallActive(callId);
+				useCallStore.getState().setCall(mainCall);
+				useCallStore.getState().setDirection('incoming');
+				await waitForNavigationReady();
+				Navigation.navigate('CallView');
+				this.resolveRoomIdFromContact(mainCall.remoteParticipants[0]?.contact).catch(error => {
+					log(error);
+				});
+			} else {
 				terminateNativeCall(callId);
 				const st = useCallStore.getState();
 				if (st.nativeAcceptedCallId === callId) {
 					st.resetNativeCallId();
 				}
-				showErrorAlert(I18n.t('VoIP_Answer_Failed'), I18n.t('Oops'));
-				return;
+				log(new Error(`[VoIP] Call not found after accept: ${callId}`));
 			}
-			RNCallKeep.setCurrentCallActive(callId);
-			useCallStore.getState().setCall(mainCall);
-			useCallStore.getState().setDirection('incoming');
-			await waitForNavigationReady();
-			Navigation.navigate('CallView');
-			this.resolveRoomIdFromContact(mainCall.remoteParticipants[0]?.contact).catch(error => {
-				log(error);
-			});
-		} else {
-			terminateNativeCall(callId);
-			const st = useCallStore.getState();
-			if (st.nativeAcceptedCallId === callId) {
-				st.resetNativeCallId();
-			}
-			log(new Error(`[VoIP] Call not found after accept: ${callId}`));
+		} finally {
+			this.answeringCallIds.delete(callId);
 		}
 	};
 
@@ -229,12 +252,9 @@ class MediaSessionInstance {
 			showErrorAlert(I18n.t('VoIP_Still_Connecting'), I18n.t('Oops'));
 			return;
 		}
-		const granted = await requestVoipCallPermissions();
-		if (!granted) {
-			showErrorAlert(
-				I18n.t('Go_to_your_device_settings_and_allow_microphone'),
-				I18n.t('Microphone_access_needed_to_record_audio')
-			);
+		const permission = await requestVoipCallPermissions();
+		if (!permission.granted) {
+			showVoipMicrophoneDeniedAlert(permission.canAskAgain);
 			return;
 		}
 		// Re-evaluate: an incoming call may have been accepted during the permission prompt.
@@ -343,6 +363,7 @@ class MediaSessionInstance {
 		mediaSessionStore.dispose();
 		this.instance = null;
 		pendingHangups.clear();
+		this.answeringCallIds.clear();
 		useCallStore.getState().reset();
 	}
 }

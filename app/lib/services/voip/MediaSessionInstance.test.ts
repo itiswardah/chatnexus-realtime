@@ -129,9 +129,15 @@ jest.mock('../../navigation/appNavigation', () => ({
 	waitForNavigationReady: jest.fn().mockResolvedValue(undefined)
 }));
 
-const mockRequestVoipCallPermissions = jest.fn().mockResolvedValue(true);
+const mockRequestVoipCallPermissions = jest.fn().mockResolvedValue({ granted: true, canAskAgain: true });
+const mockHasVoipCallPermission = jest.fn().mockResolvedValue(true);
+const mockShowVoipMicrophoneDeniedAlert = jest.fn();
+const mockPreAcquireVoipMicPermission = jest.fn().mockResolvedValue(undefined);
 jest.mock('../../methods/voipCallPermissions', () => ({
-	requestVoipCallPermissions: () => mockRequestVoipCallPermissions()
+	requestVoipCallPermissions: () => mockRequestVoipCallPermissions(),
+	hasVoipCallPermission: () => mockHasVoipCallPermission(),
+	showVoipMicrophoneDeniedAlert: (...args: unknown[]) => mockShowVoipMicrophoneDeniedAlert(...args),
+	preAcquireVoipMicPermission: () => mockPreAcquireVoipMicPermission()
 }));
 
 jest.mock('react-native', () => ({
@@ -243,7 +249,9 @@ describe('MediaSessionInstance', () => {
 		jest.clearAllMocks();
 		mockStartVoipCallService.mockResolvedValue(undefined);
 		mockMediaCallsStateSignals.mockResolvedValue({ signals: [], success: true });
-		mockRequestVoipCallPermissions.mockResolvedValue(true);
+		mockRequestVoipCallPermissions.mockResolvedValue({ granted: true, canAskAgain: true });
+		mockHasVoipCallPermission.mockResolvedValue(true);
+		mockPreAcquireVoipMicPermission.mockResolvedValue(undefined);
 		createdSessions.length = 0;
 		mockGetUidDirectMessage.mockReturnValue('other-user-id');
 		mockGetDMSubscriptionByUsername.mockResolvedValue(null);
@@ -295,6 +303,11 @@ describe('MediaSessionInstance', () => {
 				expect.stringContaining('register')
 			);
 			spy.mockRestore();
+		});
+
+		it('should fire preAcquireVoipMicPermission as part of init', async () => {
+			await mediaSessionInstance.init('user-1');
+			expect(mockPreAcquireVoipMicPermission).toHaveBeenCalledTimes(1);
 		});
 	});
 
@@ -695,14 +708,15 @@ describe('MediaSessionInstance', () => {
 			expect(session.startCall).not.toHaveBeenCalled();
 		});
 
-		it('does not place call and shows error when permissions are denied', async () => {
+		it('does not place call and shows microphone denied alert when permissions are denied', async () => {
 			await mediaSessionInstance.init('user-1');
-			mockRequestVoipCallPermissions.mockResolvedValueOnce(false);
+			mockRequestVoipCallPermissions.mockResolvedValueOnce({ granted: false, canAskAgain: false });
 			const session = createdSessions[0];
 			await mediaSessionInstance.startCall('peer-2', 'user');
 			expect(mockRequestVoipCallPermissions).toHaveBeenCalled();
 			expect(session.startCall).not.toHaveBeenCalled();
-			expect(mockShowErrorAlert).toHaveBeenCalledTimes(1);
+			expect(mockShowVoipMicrophoneDeniedAlert).toHaveBeenCalledWith(false);
+			expect(mockShowErrorAlert).not.toHaveBeenCalled();
 		});
 
 		it('startCallByRoom shows alert when instance is null', async () => {
@@ -871,6 +885,66 @@ describe('MediaSessionInstance', () => {
 	});
 
 	describe('answerCall error recovery (B5)', () => {
+		it('checks microphone permission (without prompting) before accepting an incoming call', async () => {
+			await mediaSessionInstance.init('user-1');
+			const session = createdSessions[0];
+			const mainCall = {
+				callId: 'call-perm-ok',
+				accept: jest.fn().mockResolvedValue(undefined),
+				remoteParticipants: [{ contact: { username: 'bob' } }]
+			};
+			session.getCallData.mockReturnValue(mainCall);
+
+			await mediaSessionInstance.answerCall('call-perm-ok');
+
+			expect(mockHasVoipCallPermission).toHaveBeenCalledTimes(1);
+			// The answer path must never request/prompt — that is the pre-acquire-at-init job.
+			expect(mockRequestVoipCallPermissions).not.toHaveBeenCalled();
+			expect(mainCall.accept).toHaveBeenCalledTimes(1);
+		});
+
+		it('rejects the call silently (no alert) when the microphone is not granted', async () => {
+			await mediaSessionInstance.init('user-1');
+			const session = createdSessions[0];
+			const mockResetNativeCallId = jest.fn();
+			mockUseCallStoreGetState.mockReturnValue({
+				reset: mockCallStoreReset,
+				setCall: jest.fn(),
+				setRoomId: mockSetRoomId,
+				setDirection: mockSetDirection,
+				resetNativeCallId: mockResetNativeCallId,
+				call: null,
+				callId: null,
+				nativeAcceptedCallId: 'call-perm',
+				roomId: null
+			});
+			const endCallSpy = jest.spyOn(mediaSessionInstance, 'endCall');
+			mockHasVoipCallPermission.mockResolvedValueOnce(false);
+			const mainCall = {
+				callId: 'call-perm',
+				state: 'ringing',
+				accept: jest.fn().mockResolvedValue(undefined),
+				reject: jest.fn(),
+				hangup: jest.fn(),
+				remoteParticipants: [{ contact: { username: 'bob' } }]
+			};
+			session.getCallData.mockReturnValue(mainCall);
+
+			await mediaSessionInstance.answerCall('call-perm');
+
+			expect(endCallSpy).toHaveBeenCalledWith('call-perm');
+			expect(mainCall.accept).not.toHaveBeenCalled();
+			// accept() never ran, so the call is still 'ringing' — endCall must reject(), not hangup().
+			expect(mainCall.reject).toHaveBeenCalledTimes(1);
+			expect(mainCall.hangup).not.toHaveBeenCalled();
+			expect(mockTerminateNativeCall).toHaveBeenCalledWith('call-perm');
+			expect(mockResetNativeCallId).toHaveBeenCalled();
+			// The app may be locked/backgrounded here — an alert would be invisible/confusing. Stay silent.
+			expect(mockShowVoipMicrophoneDeniedAlert).not.toHaveBeenCalled();
+			expect(Navigation.navigate).not.toHaveBeenCalled();
+			endCallSpy.mockRestore();
+		});
+
 		it('terminates native call and resets nativeAcceptedCallId when accept() rejects', async () => {
 			await mediaSessionInstance.init('user-1');
 			const session = createdSessions[0];
@@ -928,6 +1002,63 @@ describe('MediaSessionInstance', () => {
 
 			expect(mockSetCall).not.toHaveBeenCalled();
 			expect(Navigation.navigate).not.toHaveBeenCalled();
+		});
+	});
+
+	describe('answerCall in-flight de-duplication', () => {
+		it('accepts and navigates only once for concurrent answerCall on the same callId', async () => {
+			await mediaSessionInstance.init('user-1');
+			const session = createdSessions[0];
+			const mainCall = {
+				callId: 'call-dup',
+				accept: jest.fn().mockResolvedValue(undefined),
+				remoteParticipants: [{ contact: { username: 'bob' } }]
+			};
+			session.getCallData.mockReturnValue(mainCall);
+
+			await Promise.all([mediaSessionInstance.answerCall('call-dup'), mediaSessionInstance.answerCall('call-dup')]);
+
+			expect(mainCall.accept).toHaveBeenCalledTimes(1);
+			expect(Navigation.navigate).toHaveBeenCalledTimes(1);
+		});
+
+		it('ends the call only once for concurrent denied answerCall on the same callId', async () => {
+			await mediaSessionInstance.init('user-1');
+			const session = createdSessions[0];
+			const endCallSpy = jest.spyOn(mediaSessionInstance, 'endCall').mockImplementation(() => {});
+			mockHasVoipCallPermission.mockResolvedValue(false);
+			const mainCall = {
+				callId: 'call-dup-deny',
+				state: 'ringing',
+				accept: jest.fn(),
+				reject: jest.fn(),
+				hangup: jest.fn(),
+				remoteParticipants: [{ contact: { username: 'bob' } }]
+			};
+			session.getCallData.mockReturnValue(mainCall);
+
+			await Promise.all([mediaSessionInstance.answerCall('call-dup-deny'), mediaSessionInstance.answerCall('call-dup-deny')]);
+
+			expect(endCallSpy).toHaveBeenCalledTimes(1);
+			expect(mockShowVoipMicrophoneDeniedAlert).not.toHaveBeenCalled();
+			expect(mainCall.accept).not.toHaveBeenCalled();
+			endCallSpy.mockRestore();
+		});
+
+		it('allows a fresh answer for the same callId after the previous attempt settles', async () => {
+			await mediaSessionInstance.init('user-1');
+			const session = createdSessions[0];
+			const mainCall = {
+				callId: 'call-retry',
+				accept: jest.fn().mockResolvedValue(undefined),
+				remoteParticipants: [{ contact: { username: 'bob' } }]
+			};
+			session.getCallData.mockReturnValue(mainCall);
+
+			await mediaSessionInstance.answerCall('call-retry');
+			await mediaSessionInstance.answerCall('call-retry');
+
+			expect(mainCall.accept).toHaveBeenCalledTimes(2);
 		});
 	});
 

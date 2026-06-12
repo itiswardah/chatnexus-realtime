@@ -6,7 +6,7 @@ Cross-runtime sequence diagrams for the handshakes that span TypeScript, Swift, 
 
 ## 1. Init and teardown
 
-Login establishes the singleton; logout or server switch tears it down. The DDP listener and Redux subscriptions live for the duration of the session.
+Login establishes the singleton; logout or server switch tears it down. The DDP listener and Redux subscriptions live for the duration of the session. At the end of init, JS pre-acquires the OS microphone permission (fire-and-forget, suppressed if a call is already active) because an incoming call on a locked/backgrounded device cannot show a permission dialog. See `CONTEXT.md`.
 
 ```mermaid
 sequenceDiagram
@@ -37,6 +37,7 @@ sequenceDiagram
     JS->>Sig: subscribe newCall events
     Native->>JS: VoipPushTokenRegistered (iOS only)
     JS->>Server: register push token
+    Note over JS: Pre-acquire microphone permission (fire-and-forget); skipped if a call is already active.
 
     Note over User,Native: Session ready. Outgoing and incoming calls can now bind.
 
@@ -48,7 +49,7 @@ sequenceDiagram
     JS->>JS: clear call store (preserving native-accepted id)
 ```
 
-_Last verified: cd2faa00a_
+_Last verified: 597836364_
 
 ---
 
@@ -109,6 +110,8 @@ _Last verified: cd2faa00a_
 
 The signaling session sees the call first via DDP. Native still owns the system call UI and still issues the REST accept, but JS is alive throughout, so the warm path converges quickly. `answerCall` is idempotent; the DDP `notification/accepted` and the REST replay race harmlessly.
 
+At push receipt, native first runs the **Incoming-push gate**: if the OS microphone permission is denied it suppresses the call locally (**Suppress-without-ringing**) before any ringing UI — truly silent on Android (no Telecom, no notification), a sub-second CallKit flash on iOS — and never hands the call to JS. Suppression signals nothing to the server, so the call keeps ringing on the user's other devices. Only if granted does it report the call and ring. Before binding, `answerCall` then runs a **check-only** microphone gate as a backstop — it never prompts (the device may be locked/backgrounded) and ends the call silently if the mic was revoked since push receipt (by then native has already accepted, so the call cannot return to other devices). The permission is pre-acquired at init (flow 1).
+
 ```mermaid
 sequenceDiagram
     autonumber
@@ -123,13 +126,19 @@ sequenceDiagram
     participant User
 
     Server->>Native: VoIP push (PushKit / FCM data)
-    Native->>OS: report incoming call
-    OS->>User: ringtone, system call UI
+    Note over Native: Incoming-push gate — read OS microphone permission
+    alt microphone denied
+        Note over Native,OS: Suppress-without-ringing — no server signal, other devices keep ringing. Android: nothing shown. iOS: report placeholder + end (sub-second flash). No JS handoff.
+    else microphone granted
+        Native->>OS: report incoming call
+        OS->>User: ringtone, system call UI
+    end
     Server-->>JS: DDP media-signal (incoming offer)
     JS->>Sig: process signal (newCall registered as callee)
 
     User->>OS: Accept
     OS->>Native: accept action
+    Note over JS: Check-only mic gate (no prompt). Not granted → end the call silently.
     Native->>Server: REST media-calls.answer (per-call DDP)
     Server-->>Native: ok
     Native->>Events: VoipAcceptSucceeded
@@ -154,7 +163,7 @@ sequenceDiagram
     Note over Server,JS: Concurrent path — DDP notification/accepted may arrive first, matcher gates by mobileDeviceId and triggers the same answerCall (idempotent).
 ```
 
-_Last verified: cd2faa00a_
+_Last verified: a17628945_
 
 ---
 

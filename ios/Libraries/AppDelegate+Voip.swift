@@ -80,6 +80,17 @@ extension AppDelegate: PKPushRegistryDelegate {
     }
 
     if !VoipRegion.isChina() {
+      // Mic denied: report a placeholder call and end it immediately — PushKit requires a CallKit
+      // report before returning. Nothing is signalled to the server, so the call keeps ringing on
+      // the user's other devices; nothing is stashed for JS.
+      guard VoipService.hasMicrophonePermission() else {
+        #if DEBUG
+        print("[\(voipAppDelegateLogTag)] Microphone permission denied — suppressing incoming call \(callId) without ringing")
+        #endif
+        reportPlaceholderCallAndEnd(callId, caller)
+        return
+      }
+
       VoipService.prepareIncomingCall(voipPayload, storeEventsForJs: true)
 
       reportVoipIncomingCallToCallKit(
