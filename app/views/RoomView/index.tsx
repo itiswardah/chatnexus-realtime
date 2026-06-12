@@ -91,7 +91,8 @@ import {
 	canAutoTranslate as canAutoTranslateMethod,
 	debounce,
 	isIOS,
-	hasPermission
+	hasPermission,
+	tsToMs
 } from '../../lib/methods/helpers';
 import { withActionSheet } from '../../containers/ActionSheet';
 import { goRoom, type TGoRoomItem } from '../../lib/methods/helpers/goRoom';
@@ -99,6 +100,7 @@ import { ComposerAttachments, type IMessageComposerRef, MessageComposerContainer
 import { RoomContext } from './context';
 import AudioManager from '../../lib/methods/AudioManager';
 import { type IListContainerRef, type TListRef } from './List/definitions';
+import { anchorForServerChunk, type AnchorMessage } from './List/hooks/anchorResolver';
 import { getMessageById } from '../../lib/database/services/Message';
 import { getThreadById } from '../../lib/database/services/Thread';
 import { isE2EEDisabledEncryptedRoom, isMissingRoomE2EEKey } from '../../lib/encryption/utils';
@@ -238,7 +240,7 @@ class RoomView extends Component<IRoomViewProps, IRoomViewState> {
 				}
 			}
 			if (this.jumpToMessageId) {
-				this.jumpToMessage(this.jumpToMessageId);
+				this.consumeJumpParam(this.jumpToMessageId);
 			}
 			if (this.jumpToThreadId && !this.jumpToMessageId) {
 				this.navToThread({ tmid: this.jumpToThreadId });
@@ -305,7 +307,7 @@ class RoomView extends Component<IRoomViewProps, IRoomViewState> {
 		const { insets, route, encryptionEnabled } = this.props;
 
 		if (route?.params?.jumpToMessageId && route?.params?.jumpToMessageId !== prevProps.route?.params?.jumpToMessageId) {
-			this.jumpToMessage(route?.params?.jumpToMessageId);
+			this.consumeJumpParam(route?.params?.jumpToMessageId);
 		}
 
 		if (route?.params?.jumpToThreadId && route?.params?.jumpToThreadId !== prevProps.route?.params?.jumpToThreadId) {
@@ -1002,6 +1004,14 @@ class RoomView extends Component<IRoomViewProps, IRoomViewState> {
 		}
 	};
 
+	// Fire a jump from a Navigation param, then consume the one-shot param so re-selecting the SAME
+	// message id reads as a change (undefined -> id edge) and re-fires, instead of matching a stale
+	// param and no-opping. Both mount (initial param) and update (Search delivers via setParams) use this.
+	consumeJumpParam = (messageId: string) => {
+		this.jumpToMessage(messageId);
+		this.props.navigation.setParams({ jumpToMessageId: undefined });
+	};
+
 	jumpToMessage = async (messageId: string, isFromReply?: boolean) => {
 		try {
 			sendLoadingEvent({ visible: true, onCancel: this.cancelJumpToMessage });
@@ -1027,14 +1037,52 @@ class RoomView extends Component<IRoomViewProps, IRoomViewState> {
 				/**
 				 * if it's from server, we don't have it saved locally and so we fetch surroundings
 				 * we test if it's not from threads because we're fetching from threads currently with `loadThreadMessages`
+				 *
+				 * The fetched Chunk lets us re-anchor the Message Window onto the target in ONE step: if a
+				 * Newer Loader brackets the target's Chunk it is non-contiguous with the Live Tail, so we
+				 * derive a finite upper ts bound (highTs) for an Anchored Window centered on it. A
+				 * contiguous target resolves to null and stays a Live Window. Thread/local targets are
+				 * never anchored.
 				 */
-				if (message.fromServer && !message.tmid && this.rid) {
-					await loadSurroundingMessages({ messageId, rid: this.rid });
+				let highTs: number | null = null;
+				// Anchor the Message Window onto the target only when it is NOT already in the rendered
+				// window. An in-window target (e.g. a quoted reply to a nearby message) scrolls in place
+				// with no re-seed, preserving the fast path and keeping the Live Tail intact. Gating on
+				// window membership (not message.fromServer) is what fixes locally-cached out-of-window
+				// targets, which previously skipped anchoring entirely and silently aborted the jump.
+				const inWindow = this.list.current?.isMessageInWindow(message.id) ?? false;
+				if (!message.tmid && this.rid && !inWindow) {
+					if (message.fromServer) {
+						// Not cached locally: fetch one Chunk around the target so a Newer Loader can bracket it.
+						// A chunk with no Newer Loader above the target reaches the Live Tail (e.g. a push
+						// notification for a brand-new message), so the window stays live.
+						const chunk = (await loadSurroundingMessages({ messageId, rid: this.rid })) as IMessage[];
+						const anchorMessages: AnchorMessage[] = (Array.isArray(chunk) ? chunk : []).map(m => ({
+							id: m._id,
+							t: m.t,
+							ts: tsToMs(m.ts)
+						}));
+						highTs = anchorForServerChunk(anchorMessages, message.id, message.ts);
+					} else {
+						// Cached locally but out of window: reuse the Newer Loader already bracketing the
+						// target's Chunk (a gappy island from a prior jump) so the re-seeded page still
+						// exposes "Load newer" and can rejoin the Live Tail.
+						highTs = await RoomServices.getLocalAnchorTs(this.rid, message.ts);
+						// No bracketing Loader (contiguous cached region): anchor at the target's own ts so
+						// the window still re-seeds onto it. Without this a local out-of-window target never
+						// re-observes and the jump silently aborts after the safety timeout, dropping the
+						// user back to the Live Tail (which is then reachable via the FAB).
+						if (highTs == null && message.ts) {
+							highTs = tsToMs(message.ts);
+						}
+					}
 				}
 				// Synchronization needed for Fabric to work
 				await new Promise(res => setTimeout(res, 100));
-				await Promise.race([this.list.current?.jumpToMessage(message.id), new Promise(res => setTimeout(res, 5000))]);
-				this.cancelJumpToMessage();
+				// The list hook resolves on real completion (or via its own safety net), so we no longer
+				// race a 5s timeout that could yank a valid in-flight scroll.
+				await this.list.current?.jumpToMessage(message.id, highTs);
+				sendLoadingEvent({ visible: false });
 			}
 		} catch (error: any) {
 			if (isFromReply && error.data?.errorType === 'error-not-allowed') {
