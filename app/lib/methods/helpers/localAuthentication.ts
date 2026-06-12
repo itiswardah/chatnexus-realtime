@@ -8,17 +8,18 @@ import UserPreferences from '../userPreferences';
 import { store } from '../../store/auxStore';
 import database from '../../database';
 import { getServerTimeSync } from '../../services/getServerTimeSync';
+import { biometricTrustStore } from '../../biometricTrustStore';
 import {
 	ATTEMPTS_KEY,
-	BIOMETRY_ENABLED_KEY,
 	CHANGE_PASSCODE_EMITTER,
+	E2E_AUTO_LOCK_TIME,
 	LOCAL_AUTHENTICATE_EMITTER,
 	LOCKED_OUT_TIMER_KEY,
 	PASSCODE_KEY
 } from '../../constants/localAuthentication';
 import I18n from '../../../i18n';
 import { setLocalAuthenticated } from '../../../actions/login';
-import { type TServerModel } from '../../../definitions';
+import { type BiometricInvalidationReason, type TServerModel, type TrustResult } from '../../../definitions';
 import EventEmitter from './events';
 import { isIOS } from './deviceInfo';
 
@@ -50,13 +51,23 @@ export const saveLastLocalAuthenticationSession = async (
 
 export const resetAttempts = (): Promise<void> => AsyncStorage.multiRemove([LOCKED_OUT_TIMER_KEY, ATTEMPTS_KEY]);
 
-const openModal = (hasBiometry: boolean, force?: boolean) =>
+// Typed rejection reason for the modal promises so catch blocks can tell a benign user-cancel
+// (or a request superseded by a newer one) apart from a real failure like a storage write throwing.
+export class UserCanceledError extends Error {
+	constructor() {
+		super('User canceled local authentication');
+		this.name = 'UserCanceledError';
+	}
+}
+
+const openModal = (hasBiometry: boolean, force?: boolean, reason?: BiometricInvalidationReason) =>
 	new Promise<void>((resolve, reject) => {
 		EventEmitter.emit(LOCAL_AUTHENTICATE_EMITTER, {
 			submit: () => resolve(),
 			hasBiometry,
 			force,
-			cancel: () => reject()
+			reason,
+			cancel: () => reject(new UserCanceledError())
 		});
 	});
 
@@ -64,7 +75,7 @@ const openChangePasscodeModal = ({ force }: { force: boolean }) =>
 	new Promise<string>((resolve, reject) => {
 		EventEmitter.emit(CHANGE_PASSCODE_EMITTER, {
 			submit: (passcode: string) => resolve(passcode),
-			cancel: () => reject(),
+			cancel: () => reject(new UserCanceledError()),
 			force
 		});
 	});
@@ -74,21 +85,34 @@ export const changePasscode = async ({ force = false }: { force: boolean }): Pro
 	UserPreferences.setString(PASSCODE_KEY, sha256(passcode));
 };
 
-export const biometryAuth = (force?: boolean): Promise<LocalAuthentication.LocalAuthenticationResult> =>
-	LocalAuthentication.authenticateAsync({
-		disableDeviceFallback: true,
-		cancelLabel: force ? I18n.t('Dont_activate') : I18n.t('Local_authentication_biometry_fallback'),
-		promptMessage: I18n.t('Local_authentication_biometry_title')
-	});
+const buildPromptCopy = (force?: boolean) => ({
+	title: I18n.t('Local_authentication_biometry_title'),
+	cancel: force ? I18n.t('Dont_activate') : I18n.t('Local_authentication_biometry_fallback')
+});
+
+export const biometryAuth = (force?: boolean): Promise<TrustResult> =>
+	biometricTrustStore.verify({ promptCopy: buildPromptCopy(force) });
 
 /*
  * It'll help us to get the permission to use FaceID
  * and enable/disable the biometry when user put their first passcode
  */
 const checkBiometry = async () => {
-	const result = await biometryAuth(true);
-	const isBiometryEnabled = !!result?.success;
-	UserPreferences.setBool(BIOMETRY_ENABLED_KEY, isBiometryEnabled);
+	// Writing the sentinel is silent on both platforms, so it can't double as consent. Enroll, then
+	// prompt once to ask the user to opt in to biometric unlock — tapping "Don't activate" (the cancel
+	// label from buildPromptCopy(true)) opts out, and we tear the sentinel back down.
+	const enrollResult = await biometricTrustStore.enroll();
+	if (enrollResult.kind !== 'success') {
+		biometricTrustStore.setEnabled(false);
+		return false;
+	}
+
+	const consent = await biometricTrustStore.verify({ promptCopy: buildPromptCopy(true) });
+	const isBiometryEnabled = consent.kind === 'success';
+	if (!isBiometryEnabled) {
+		await biometricTrustStore.disenroll();
+	}
+	biometricTrustStore.setEnabled(isBiometryEnabled);
 	return isBiometryEnabled;
 };
 
@@ -110,17 +134,24 @@ const hideSplashScreen = async () => {
 	}
 };
 
-export const handleLocalAuthentication = async (canCloseModal = false) => {
-	// let hasBiometry = false;
-	let hasBiometry = UserPreferences.getBool(BIOMETRY_ENABLED_KEY) ?? false;
-
-	// if biometry is enabled on the app
-	if (hasBiometry) {
-		const isEnrolled = await LocalAuthentication.isEnrolledAsync();
-		hasBiometry = isEnrolled;
+const hasSupportedBiometry = async (): Promise<boolean> => {
+	try {
+		return await LocalAuthentication.isEnrolledAsync();
+	} catch {
+		return false;
 	}
+};
 
-	// Authenticate
+export const handleLocalAuthentication = async (canCloseModal = false) => {
+	// Check the cheap persisted flag first; passcode-only users shouldn't pay the native capability
+	// check on every lock event.
+	const biometryEnabled = biometricTrustStore.isEnabled();
+	const hasBiometry = biometryEnabled && (await hasSupportedBiometry());
+
+	// Open the passcode modal first so it covers the app, then let PasscodeEnter prompt biometry from
+	// behind it (its mount-time auto-biometry). Prompting here as an upstream preflight would fire the
+	// OS biometric sheet with the app content still visible underneath, defeating screen lock — so the
+	// verify()/invalidation flow lives in PasscodeEnter's biometry() for both the auto and button paths.
 	await openModal(hasBiometry, canCloseModal);
 };
 
@@ -148,8 +179,11 @@ export const localAuthenticate = async (server: string): Promise<void> => {
 			// diff to last authenticated session
 			const diffToLastSession = dayjs(timesync).diff(serverRecord?.lastLocalAuthenticatedSession, 'seconds');
 
+			// During E2E runs we use a shorter threshold so tests don't have to wait past the smallest user-facing option (60s)
+			const autoLockTime = process.env.RUNNING_E2E_TESTS === 'true' ? E2E_AUTO_LOCK_TIME : serverRecord?.autoLockTime;
+
 			// if it was not possible to get `timesync` from server or the last authenticated session is older than the configured auto lock time, authentication is required
-			if (!timesync || (serverRecord?.autoLockTime && diffToLastSession >= serverRecord.autoLockTime)) {
+			if (!timesync || (autoLockTime && diffToLastSession >= autoLockTime)) {
 				await hideSplashScreen();
 
 				// set isLocalAuthenticated to false
@@ -169,7 +203,7 @@ export const localAuthenticate = async (server: string): Promise<void> => {
 
 export const supportedBiometryLabel = async (): Promise<string | null> => {
 	try {
-		const enrolled = await LocalAuthentication.isEnrolledAsync();
+		const enrolled = await hasSupportedBiometry();
 
 		if (!enrolled) {
 			return null;

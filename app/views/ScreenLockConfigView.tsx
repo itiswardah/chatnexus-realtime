@@ -10,13 +10,14 @@ import {
 	changePasscode,
 	checkHasPasscode,
 	supportedBiometryLabel,
-	handleLocalAuthentication
+	handleLocalAuthentication,
+	UserCanceledError
 } from '../lib/methods/helpers/localAuthentication';
-import { BIOMETRY_ENABLED_KEY, DEFAULT_AUTO_LOCK } from '../lib/constants/localAuthentication';
+import { DEFAULT_AUTO_LOCK } from '../lib/constants/localAuthentication';
+import { biometricTrustStore } from '../lib/biometricTrustStore';
 import { themes } from '../lib/constants/colors';
 import SafeAreaView from '../containers/SafeAreaView';
-import { events, logEvent } from '../lib/methods/helpers/log';
-import userPreferences from '../lib/methods/userPreferences';
+import log, { events, logEvent } from '../lib/methods/helpers/log';
 import { type IApplicationState, type TServerModel } from '../definitions';
 import Switch from '../containers/Switch';
 
@@ -125,31 +126,66 @@ class ScreenLockConfigView extends Component<IScreenLockConfigViewProps, IScreen
 	};
 
 	hasBiometry = () => {
-		const biometry = userPreferences.getBool(BIOMETRY_ENABLED_KEY) ?? DEFAULT_BIOMETRY;
+		const biometry = biometricTrustStore.isEnabled();
 		this.setState({ biometry });
 	};
 
 	changePasscode = async ({ force }: { force: boolean }) => {
 		const { autoLock } = this.state;
 		if (autoLock) {
-			await handleLocalAuthentication(true);
+			try {
+				await handleLocalAuthentication(true);
+			} catch {
+				// User dismissed the unlock modal — abort the passcode change.
+				return;
+			}
 		}
 		logEvent(events.SLC_CHANGE_PASSCODE);
-		await changePasscode({ force });
+		try {
+			await changePasscode({ force });
+		} catch (e) {
+			// A dismissed modal is benign; anything else (e.g. persisting the new passcode failed)
+			// must not be silently swallowed as if it were a cancel.
+			if (!(e instanceof UserCanceledError)) {
+				log(e);
+			}
+		}
 	};
 
-	toggleAutoLock = () => {
-		logEvent(events.SLC_TOGGLE_AUTOLOCK);
+	// Accepts the Switch's target value so the row onPress (List.Item passes the title string —
+	// any non-boolean arg → flip) and the Switch's onValueChange converge on the same target; the
+	// updater guard makes a double fire from a single tap (row press + switch value-change) a no-op
+	// instead of toggling back, and skips the side effects (checkHasPasscode/save) for the
+	// discarded duplicate.
+	toggleAutoLock = (value?: boolean) => {
+		if (this.props.Force_Screen_Lock) {
+			return;
+		}
+		const target = typeof value === 'boolean' ? value : !this.state.autoLock;
+		let applied = false;
 		this.setState(
-			({ autoLock }) => ({ autoLock: !autoLock, autoLockTime: DEFAULT_AUTO_LOCK }),
+			({ autoLock }) => {
+				if (autoLock === target) {
+					return null;
+				}
+				applied = true;
+				return { autoLock: target, autoLockTime: DEFAULT_AUTO_LOCK };
+			},
 			async () => {
+				if (!applied) {
+					return;
+				}
+				logEvent(events.SLC_TOGGLE_AUTOLOCK);
 				const { autoLock } = this.state;
 				if (autoLock) {
 					try {
 						await checkHasPasscode({ force: false });
 						this.hasBiometry();
 					} catch {
+						// Revert the toggle; its own callback persists the reverted state, so skip the
+						// save() below — otherwise one canceled toggle issues two writes.
 						this.toggleAutoLock();
+						return;
 					}
 				}
 				this.save();
@@ -161,9 +197,15 @@ class ScreenLockConfigView extends Component<IScreenLockConfigViewProps, IScreen
 		logEvent(events.SLC_TOGGLE_BIOMETRY);
 		this.setState(
 			({ biometry }) => ({ biometry: !biometry }),
-			() => {
+			async () => {
 				const { biometry } = this.state;
-				userPreferences.setBool(BIOMETRY_ENABLED_KEY, biometry);
+				const result = await biometricTrustStore.setBiometryEnabled(biometry);
+				if (result.kind !== 'success') {
+					// setBiometryEnabled only fails on the enable path and always forces the persisted
+					// flag off, so the correct UI state is unconditionally `false` — a relative flip
+					// could land on `true` if another toggle interleaved during the await.
+					this.setState({ biometry: false });
+				}
 			}
 		);
 	};
@@ -195,6 +237,7 @@ class ScreenLockConfigView extends Component<IScreenLockConfigViewProps, IScreen
 					translateTitle={false}
 					additionalAccessibilityLabel={this.isSelected(value)}
 					additionalAccessibilityLabelCheck
+					testID={`screen-lock-config-view-auto-lock-time-${value}`}
 				/>
 				<List.Separator />
 			</>
@@ -263,20 +306,30 @@ class ScreenLockConfigView extends Component<IScreenLockConfigViewProps, IScreen
 
 	render() {
 		const { autoLock } = this.state;
+		const { Force_Screen_Lock } = this.props;
 		return (
-			<SafeAreaView>
+			<SafeAreaView testID='screen-lock-config-view'>
 				<List.Container>
 					<List.Section>
 						<List.Separator />
 						<List.Item
+							testID='screen-lock-config-view-auto-lock'
 							title='Local_authentication_unlock_option'
 							right={() => this.renderAutoLockSwitch()}
 							additionalAccessibilityLabel={autoLock}
+							onPress={Force_Screen_Lock ? undefined : this.toggleAutoLock}
+							disabled={Force_Screen_Lock}
+							accessibilityRole='switch'
 						/>
 						{autoLock ? (
 							<>
 								<List.Separator />
-								<List.Item title='Local_authentication_change_passcode' onPress={this.changePasscode} showActionIndicator />
+								<List.Item
+									title='Local_authentication_change_passcode'
+									onPress={() => this.changePasscode({ force: false })}
+									showActionIndicator
+									testID='screen-lock-config-view-change-passcode'
+								/>
 							</>
 						) : null}
 						<List.Separator />
