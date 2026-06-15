@@ -63,7 +63,8 @@ const RoomInfoView = (): ReactElement => {
 		// permissions
 		editRoomPermission,
 		editOmnichannelContact,
-		editLivechatRoomCustomfields
+		editLivechatRoomCustomfields,
+		activeUsers
 	} = useAppSelector(state => ({
 		subscribedRoom: state.room.subscribedRoom,
 		isMasterDetail: state.app.isMasterDetail,
@@ -73,8 +74,12 @@ const RoomInfoView = (): ReactElement => {
 		// permissions
 		editRoomPermission: state.permissions['edit-room'],
 		editOmnichannelContact: state.permissions['edit-omnichannel-contact'],
-		editLivechatRoomCustomfields: state.permissions['edit-livechat-room-customfields']
+		editLivechatRoomCustomfields: state.permissions['edit-livechat-room-customfields'],
+		activeUsers: state.activeUsers
 	}));
+
+	const roomUserId = isDirect ? getUidDirectMessage({ ...(room || { rid, t }), itsMe }) : undefined;
+	const activeUserStatus = roomUserId ? activeUsers[roomUserId] : undefined;
 
 	const { colors } = useTheme();
 
@@ -291,7 +296,6 @@ const RoomInfoView = (): ReactElement => {
 					<RoomInfoViewAvatar
 						username={room?.name || roomUser.username}
 						rid={room?.rid}
-						userId={roomUser?._id}
 						handleEditAvatar={() => navigate('ChangeAvatarView', { titleHeader: I18n.t('Room_Info'), room, t, context: 'room' })}
 						showEdit={showEdit}
 						type={t}
@@ -301,7 +305,10 @@ const RoomInfoView = (): ReactElement => {
 						room={room || roomUser}
 						name={roomUser?.name}
 						username={roomUser?.username}
-						statusText={roomUser?.statusText}
+						userId={roomUser?._id}
+						status={activeUserStatus?.status || roomUser?.status}
+						statusText={activeUserStatus?.statusText || roomUser?.statusText}
+						statusExpiresAt={activeUserStatus?.statusExpiresAt || roomUser?.statusExpiresAt}
 					/>
 					<RoomInfoButtons
 						rid={room?.rid || rid}

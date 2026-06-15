@@ -2,12 +2,15 @@ import { Text, View } from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import { type ReactElement } from 'react';
 
-import { type ISubscription, SubscriptionType } from '../../../definitions';
+import { type ISubscription, type TUserStatus, SubscriptionType, STATUS_I18N_KEYS } from '../../../definitions';
 import styles from '../styles';
 import { useTheme } from '../../../theme';
 import RoomTypeIcon from '../../../containers/RoomTypeIcon';
 import { getRoomTitle } from '../../../lib/methods/helpers';
+import { formatStatusExpiry } from '../../../lib/methods/helpers/formatStatusExpiry';
 import CollapsibleText from '../../../containers/CollapsibleText';
+import { CustomIcon } from '../../../containers/CustomIcon';
+import Status from '../../../containers/Status';
 import EventEmitter from '../../../lib/methods/helpers/events';
 import { LISTENER } from '../../../containers/Toast';
 import I18n from '../../../i18n';
@@ -16,11 +19,23 @@ interface IRoomInfoViewTitle {
 	room?: ISubscription;
 	name?: string;
 	username: string;
+	userId?: string;
+	status?: TUserStatus;
 	statusText?: string;
+	statusExpiresAt?: string;
 	type: SubscriptionType;
 }
 
-const RoomInfoViewTitle = ({ room, name, username, statusText, type }: IRoomInfoViewTitle): ReactElement => {
+const RoomInfoViewTitle = ({
+	room,
+	name,
+	username,
+	userId,
+	status,
+	statusText,
+	statusExpiresAt,
+	type
+}: IRoomInfoViewTitle): ReactElement => {
 	const { colors } = useTheme();
 
 	const copyInfoToClipboard = (data: string) => {
@@ -29,6 +44,9 @@ const RoomInfoViewTitle = ({ room, name, username, statusText, type }: IRoomInfo
 	};
 
 	if (type === SubscriptionType.DIRECT) {
+		const presenceLabel = !statusText && status ? STATUS_I18N_KEYS[status] : undefined;
+		const formattedExpiry = statusExpiresAt ? formatStatusExpiry(statusExpiresAt) : undefined;
+
 		return (
 			<View style={styles.roomInfoViewTitleContainer}>
 				<Text
@@ -44,12 +62,31 @@ const RoomInfoViewTitle = ({ room, name, username, statusText, type }: IRoomInfo
 						style={[styles.roomUsername, { color: colors.fontSecondaryInfo }]}>{`@${username}`}</Text>
 				)}
 				{!!statusText && (
-					<View testID='room-info-view-custom-status'>
+					<View testID='room-info-view-custom-status' style={styles.statusRow}>
+						{userId && <Status size={12} id={userId} />}
 						<CollapsibleText
 							linesToTruncate={2}
 							msg={statusText}
-							style={[styles.roomUsername, { color: colors.fontSecondaryInfo }]}
+							style={[styles.statusText, { color: colors.fontTitlesLabels }]}
 						/>
+					</View>
+				)}
+				{!!presenceLabel && (
+					<View testID='room-info-view-presence-status' style={styles.statusRow}>
+						{userId && <Status size={12} id={userId} />}
+						<Text style={[styles.statusText, { color: colors.fontTitlesLabels }]}>{I18n.t(presenceLabel)}</Text>
+					</View>
+				)}
+				{!!formattedExpiry && (
+					<View testID='room-info-view-status-expiry' style={styles.expiryContainer}>
+						<CustomIcon
+							name='clock'
+							size={14}
+							color={colors.fontSecondaryInfo}
+							accessibilityElementsHidden
+							importantForAccessibility='no'
+						/>
+						<Text style={[styles.expiryText, { color: colors.fontSecondaryInfo }]}>{formattedExpiry}</Text>
 					</View>
 				)}
 			</View>

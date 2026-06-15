@@ -6,6 +6,7 @@ import sharedStyles from '../Styles';
 export default StyleSheet.create({
 	roomInfoContainer: {
 		paddingHorizontal: PADDING_HORIZONTAL,
+		paddingVertical: 4,
 		flexDirection: 'row',
 		alignItems: 'center'
 	},
@@ -30,5 +31,11 @@ export default StyleSheet.create({
 	},
 	actionIndicator: {
 		...(I18nManager.isRTL ? { transform: [{ rotate: '180deg' }] } : {})
+	},
+	statusRow: {
+		flexDirection: 'row',
+		alignItems: 'center',
+		gap: 4,
+		marginTop: 2
 	}
 });

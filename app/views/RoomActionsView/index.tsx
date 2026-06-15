@@ -16,14 +16,17 @@ import { MarkdownPreview } from '../../containers/markdown';
 import RoomTypeIcon from '../../containers/RoomTypeIcon';
 import SafeAreaView from '../../containers/SafeAreaView';
 import Status from '../../containers/Status';
+import { CustomIcon } from '../../containers/CustomIcon';
 import {
 	type IApplicationState,
 	type IBaseScreen,
 	type ISubscription,
 	type IUser,
 	SubscriptionType,
-	type TSubscriptionModel
+	type TSubscriptionModel,
+	STATUS_I18N_KEYS
 } from '../../definitions';
+import { type IActiveUsers } from '../../reducers/activeUsers';
 import { withDimensions } from '../../dimensions';
 import I18n from '../../i18n';
 import database from '../../lib/database';
@@ -33,8 +36,8 @@ import { type ChatsStackParamList } from '../../stacks/types';
 import { withTheme } from '../../theme';
 import { showConfirmationAlert, showErrorAlert } from '../../lib/methods/helpers/info';
 import log, { events, logEvent } from '../../lib/methods/helpers/log';
+import { formatStatusExpiry } from '../../lib/methods/helpers/formatStatusExpiry';
 import Touch from '../../containers/Touch';
-import sharedStyles from '../Styles';
 import styles from './styles';
 import { ERoomType } from '../../definitions/ERoomType';
 import { E2E_ROOM_TYPES } from '../../lib/constants/keys';
@@ -107,6 +110,7 @@ interface IRoomActionsViewProps extends IActionSheetProvider, IBaseScreen<StackT
 	videoConf_Enable_Channels: boolean;
 	videoConf_Enable_Groups: boolean;
 	videoConf_Enable_Teams: boolean;
+	activeUsers: IActiveUsers;
 }
 
 interface IRoomActionsViewState {
@@ -464,13 +468,24 @@ class RoomActionsView extends Component<IRoomActionsViewProps, IRoomActionsViewS
 
 	updateRoomMember = async () => {
 		const { room } = this.state;
+		const { activeUsers } = this.props;
 
 		try {
 			if (!isGroupChat(room)) {
 				const roomUserId = getUidDirectMessage(room);
 				const result = await getUserInfo(roomUserId);
+				const activeUserStatus = roomUserId ? activeUsers[roomUserId] : undefined;
 				if (result.success) {
-					this.setState({ member: result.user as any });
+					const user = result.user as any;
+					this.setState({
+						member: {
+							...user,
+							...(activeUserStatus?.status != null && { status: activeUserStatus.status }),
+							...(activeUserStatus?.statusText != null && { statusText: activeUserStatus.statusText }),
+							...(activeUserStatus?.statusExpiresAt != null && { statusExpiresAt: activeUserStatus.statusExpiresAt }),
+							...(activeUserStatus?.statusSource != null && { statusSource: activeUserStatus.statusSource })
+						}
+					});
 				}
 			}
 		} catch (e) {
@@ -749,10 +764,17 @@ class RoomActionsView extends Component<IRoomActionsViewProps, IRoomActionsViewS
 	renderRoomInfo = () => {
 		const { room, member } = this.state;
 		const { rid, name, t, topic, source } = room;
-		const { theme, fontScale } = this.props;
+		const { theme, fontScale, activeUsers } = this.props;
 
 		const avatar = getRoomAvatar(room);
 		const isGroupChatHandler = isGroupChat(room);
+		const roomUserId = !isGroupChatHandler && t === 'd' ? getUidDirectMessage(room) : undefined;
+		const activeUserStatus = roomUserId ? activeUsers[roomUserId] : undefined;
+		const userStatus = activeUserStatus?.status != null ? activeUserStatus.status : member.status;
+		const statusText = activeUserStatus?.statusText != null ? activeUserStatus.statusText : member.statusText;
+		const statusExpiresAt = activeUserStatus?.statusExpiresAt != null ? activeUserStatus.statusExpiresAt : member.statusExpiresAt;
+		const formattedStatusExpiry = statusExpiresAt ? formatStatusExpiry(statusExpiresAt as string) : undefined;
+		const presenceLabel = !statusText && userStatus ? STATUS_I18N_KEYS[userStatus] : undefined;
 
 		return (
 			<List.Section>
@@ -775,14 +797,8 @@ class RoomActionsView extends Component<IRoomActionsViewProps, IRoomActionsViewS
 					accessibilityLabel={I18n.t('Room_Info')}
 					enabled={!isGroupChatHandler}
 					testID='room-actions-info'>
-					<View style={[styles.roomInfoContainer, { height: 72 * fontScale }]}>
-						<Avatar text={avatar} style={styles.avatar} size={50 * fontScale} type={t} rid={rid}>
-							{t === 'd' && member._id ? (
-								<View style={[sharedStyles.status, { backgroundColor: themes[theme].surfaceRoom }]}>
-									<Status size={16} id={member._id} />
-								</View>
-							) : undefined}
-						</Avatar>
+					<View style={styles.roomInfoContainer}>
+						<Avatar text={avatar} style={styles.avatar} size={50 * fontScale} type={t} rid={rid} />
 						<View style={styles.roomTitleContainer}>
 							{room.t === 'd' ? (
 								<Text style={[styles.roomTitle, { color: themes[theme].fontTitlesLabels }]} numberOfLines={1}>
@@ -806,11 +822,36 @@ class RoomActionsView extends Component<IRoomActionsViewProps, IRoomActionsViewS
 								msg={t === 'd' ? `@${name}` : topic}
 								style={[styles.roomDescription, { color: themes[theme].fontSecondaryInfo }]}
 							/>
-							{room.t === 'd' && (
-								<MarkdownPreview
-									msg={member.statusText}
-									style={[styles.roomDescription, { color: themes[theme].fontSecondaryInfo }]}
-								/>
+							{t === 'd' && !!statusText && (
+								<View style={styles.statusRow}>
+									{roomUserId && <Status size={12} id={roomUserId} />}
+									<MarkdownPreview
+										msg={statusText}
+										style={[styles.roomDescription, { color: themes[theme].fontSecondaryInfo }]}
+									/>
+								</View>
+							)}
+							{t === 'd' && !!presenceLabel && !statusText && (
+								<View style={styles.statusRow}>
+									{roomUserId && <Status size={12} id={roomUserId} />}
+									<Text style={[styles.roomDescription, { color: themes[theme].fontSecondaryInfo }]}>
+										{I18n.t(presenceLabel)}
+									</Text>
+								</View>
+							)}
+							{t === 'd' && !!formattedStatusExpiry && (
+								<View style={styles.statusRow}>
+									<CustomIcon
+										name='clock'
+										size={14}
+										color={themes[theme].fontSecondaryInfo}
+										accessibilityElementsHidden
+										importantForAccessibility='no'
+									/>
+									<Text style={[styles.roomDescription, { color: themes[theme].fontSecondaryInfo }]}>
+										{formattedStatusExpiry}
+									</Text>
+								</View>
 							)}
 						</View>
 						{isGroupChatHandler ? null : <List.Icon name='chevron-right' style={styles.actionIndicator} />}
@@ -1327,7 +1368,8 @@ const mapStateToProps = (state: IApplicationState) => ({
 	convertTeamPermission: state.permissions['convert-team'],
 	viewCannedResponsesPermission: state.permissions['view-canned-responses'],
 	livechatAllowManualOnHold: state.settings.Livechat_allow_manual_on_hold as boolean,
-	livechatRequestComment: state.settings.Livechat_request_comment_when_closing_conversation as boolean
+	livechatRequestComment: state.settings.Livechat_request_comment_when_closing_conversation as boolean,
+	activeUsers: state.activeUsers
 });
 
 export default connect(mapStateToProps)(withTheme(withActionSheet(withDimensions(RoomActionsView))));

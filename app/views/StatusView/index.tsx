@@ -1,5 +1,5 @@
 import { useNavigation } from '@react-navigation/native';
-import { type ReactElement, useEffect } from 'react';
+import { type ReactElement, useEffect, useRef, useState } from 'react';
 import { FlatList, StyleSheet, View } from 'react-native';
 import { useDispatch, useSelector } from 'react-redux';
 import { useForm } from 'react-hook-form';
@@ -19,11 +19,12 @@ import I18n from '../../i18n';
 import { showToast } from '../../lib/methods/helpers/showToast';
 import { setUserStatus } from '../../lib/services/restApi';
 import { getUserSelector } from '../../selectors/login';
-import { showErrorAlert } from '../../lib/methods/helpers';
+import { showErrorAlert, compareServerVersion } from '../../lib/methods/helpers';
 import log, { events, logEvent } from '../../lib/methods/helpers/log';
 import { useTheme } from '../../theme';
 import Button from '../../containers/Button';
 import { USER_STATUS_TEXT_MAX_LENGTH } from '../../lib/constants/maxLength';
+import ClearAfterPicker, { type ClearAfterValue, computeExpiresAt, getInitialClearAfterState } from './ClearAfterPicker';
 
 interface IStatus {
 	id: TUserStatus;
@@ -63,6 +64,9 @@ const styles = StyleSheet.create({
 	footerComponent: {
 		marginTop: 36,
 		paddingHorizontal: 16
+	},
+	footerComponentWithPicker: {
+		marginTop: 16
 	}
 });
 
@@ -110,6 +114,8 @@ const StatusView = (): ReactElement => {
 	const Accounts_AllowInvisibleStatusOption = useSelector(
 		(state: IApplicationState) => state.settings.Accounts_AllowInvisibleStatusOption
 	);
+	const serverVersion = useSelector((state: IApplicationState) => state.server.version);
+	const supportsStatusExpiry = compareServerVersion(serverVersion, 'greaterThanOrEqualTo', '8.6.0');
 
 	const {
 		control,
@@ -125,6 +131,11 @@ const StatusView = (): ReactElement => {
 	const inputValues = watch();
 	const { statusText } = inputValues;
 
+	const initialClearAfter = getInitialClearAfterState(user.statusExpiresAt);
+	const [clearAfter, setClearAfter] = useState<ClearAfterValue>(initialClearAfter.value);
+	const [clearAfterDate, setClearAfterDate] = useState<Date | null>(initialClearAfter.customDate);
+	const clearAfterTouched = useRef(false);
+
 	const dispatch = useDispatch();
 	const { setOptions, goBack } = useNavigation();
 	const { colors } = useTheme();
@@ -132,8 +143,10 @@ const StatusView = (): ReactElement => {
 	const submit = async () => {
 		const { status } = inputValues;
 		logEvent(events.STATUS_DONE);
-		if (statusText !== user.statusText || status !== user.status) {
-			await setCustomStatus(status, statusText);
+		if (statusText !== user.statusText || status !== user.status || clearAfterTouched.current) {
+			const expiresAt =
+				clearAfterTouched.current && supportsStatusExpiry ? computeExpiresAt(clearAfter, clearAfterDate) : undefined;
+			await setCustomStatus(status, statusText, expiresAt);
 		}
 		goBack();
 	};
@@ -154,11 +167,11 @@ const StatusView = (): ReactElement => {
 		setValue('status', updatedStatus);
 	};
 
-	const setCustomStatus = async (status: TUserStatus, statusText: string) => {
+	const setCustomStatus = async (status: TUserStatus, statusText: string, expiresAt?: string | null) => {
 		sendLoadingEvent({ visible: true });
 		try {
-			await setUserStatus(status, statusText);
-			dispatch(setUser({ statusText, status }));
+			await setUserStatus(status, statusText, expiresAt);
+			dispatch(setUser({ statusText, status, ...(expiresAt !== undefined && { statusExpiresAt: expiresAt ?? undefined }) }));
 			logEvent(events.STATUS_CUSTOM);
 			showToast(I18n.t('Status_saved_successfully'));
 		} catch (e: any) {
@@ -173,12 +186,19 @@ const StatusView = (): ReactElement => {
 		sendLoadingEvent({ visible: false });
 	};
 
-	const statusType = Accounts_AllowInvisibleStatusOption ? STATUS : STATUS.filter(s => s.id !== 'offline');
+	const statusType = STATUS.filter(s => {
+		if (s.id === 'offline' && !Accounts_AllowInvisibleStatusOption) return false;
+		if (supportsStatusExpiry && s.id === 'away' && user.status !== 'away') return false;
+		return true;
+	});
 
 	const isStatusChanged = () => {
 		const { status } = inputValues;
 		if (!isValid) {
 			return true;
+		}
+		if (supportsStatusExpiry && clearAfterTouched.current) {
+			return false;
 		}
 		const isStatusEqual = status === user.status;
 		const isStatusTextEqual = (!!user.statusText && user.statusText === statusText) ?? (!user.statusText && !statusText);
@@ -186,8 +206,21 @@ const StatusView = (): ReactElement => {
 	};
 
 	const FooterComponent = () => (
-		<View style={styles.footerComponent}>
-			<Button testID='status-view-submit' disabled={isStatusChanged()} onPress={submit} title={I18n.t('Save')} />
+		<View>
+			{supportsStatusExpiry && (
+				<ClearAfterPicker
+					value={clearAfter}
+					customDate={clearAfterDate}
+					onChange={(v, d) => {
+						clearAfterTouched.current = true;
+						setClearAfter(v);
+						if (d) setClearAfterDate(d);
+					}}
+				/>
+			)}
+			<View style={[styles.footerComponent, supportsStatusExpiry && styles.footerComponentWithPicker]}>
+				<Button testID='status-view-submit' disabled={isStatusChanged()} onPress={submit} title={I18n.t('Save')} />
+			</View>
 		</View>
 	);
 
@@ -202,7 +235,7 @@ const StatusView = (): ReactElement => {
 						<ControlledFormTextInput
 							name='statusText'
 							control={control}
-							label={I18n.t('Message')}
+							label={I18n.t('Status')}
 							value={statusText}
 							containerStyle={styles.inputContainer}
 							inputStyle={styles.inputStyle}
